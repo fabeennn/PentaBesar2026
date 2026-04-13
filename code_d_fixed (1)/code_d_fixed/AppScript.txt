@@ -1,0 +1,667 @@
+// ========================================================
+// GOOGLE APPS SCRIPT — Pentas Besar 2026 (FIXED)
+// Fixes:
+//   1. Foto bukti tidak lagi #ERROR! — disimpan sebagai teks biasa + HYPERLINK aman
+//   2. Spreadsheet tidak berantakan — pakai appendRow yang aman
+//   3. Flash Sale terintegrasi: label kategori & email khusus
+//   4. Kuota akurat: Reguler 513 total, sudah terjual 42 EB → sisa 471
+//   5. Dashboard kapasitas live tersedia via ?action=quota_all
+// ========================================================
+
+const SPREADSHEET_ID   = '1VKZGhA9biNkxBuYgP77AvNRpvzWm4z1jwrJ3rBUmOOw';
+const SHEET_NAME       = 'Pemesanan Pentas Besar 2026';
+const DRIVE_FOLDER_ID  = '1YiaSZ7lzOHgxXX2ZmOYDUA7J-PEXSZ4r';
+
+// ─── KAPASITAS TOTAL (termasuk EB yang sudah selesai) ───
+// Reguler: 513 total. EB sudah ambil 42 slot dari Reguler.
+// Jadi slot reguler non-EB yang boleh dijual = 513 - 42 = 471
+// Namun kita hitung dinamis dari spreadsheet agar selalu akurat.
+const KAPASITAS_REGULER_TOTAL = 513; // total kursi reguler (inkl EB)
+const KAPASITAS_VIP   = 284;
+const KAPASITAS_VVIP  = 46;
+
+// Kolom di spreadsheet (1-based)
+const KOLOM_NOMOR_ORDER = 1;   // A
+const KOLOM_WAKTU       = 2;   // B
+const KOLOM_EMAIL       = 3;   // C
+const KOLOM_NAMA        = 4;   // D
+const KOLOM_HP          = 5;   // E
+const KOLOM_ASAL        = 6;   // F
+const KOLOM_KATEGORI    = 7;   // G
+const KOLOM_HARGA       = 8;   // H
+const KOLOM_TIKET_KE    = 9;   // I
+const KOLOM_FOTO        = 10;  // J
+const KOLOM_STATUS      = 11;  // K
+const KOLOM_KODE_TIKET  = 12;  // L
+const KOLOM_JML_TIKET   = 13;  // M
+
+// ── CONTACT PERSON ──
+const CONTACT_PERSONS = [
+  { nama: 'Tyas', wa: '089602543932' },
+  { nama: 'Mayka', wa: '085219576814' },
+  { nama: 'Eli', wa: '085643704303' }
+];
+
+// ── Tema warna per tier ──
+const TIER_THEME = {
+  'early bird':         { rowBg: '#dbeafe', accentColor: '#3b82f6', badgeBg: '#1d4ed8', codeColor: '#60a5fa', codeBg: '#0f172a', codeBorder: '#3b82f6' },
+  'reguler':            { rowBg: '#dcfce7', accentColor: '#16a34a', badgeBg: '#15803d', codeColor: '#4ade80', codeBg: '#052e16', codeBorder: '#4ade80' },
+  'reguler - flash sale': { rowBg: '#d1fae5', accentColor: '#059669', badgeBg: '#047857', codeColor: '#34d399', codeBg: '#022c22', codeBorder: '#34d399' },
+  'vip':                { rowBg: '#fef9c3', accentColor: '#ca8a04', badgeBg: '#a16207', codeColor: '#fbbf24', codeBg: '#1c1200', codeBorder: '#fbbf24' },
+  'vip - flash sale':   { rowBg: '#fef3c7', accentColor: '#d97706', badgeBg: '#92400e', codeColor: '#f59e0b', codeBg: '#1a0e00', codeBorder: '#f59e0b' },
+  'vvip':               { rowBg: '#ffedd5', accentColor: '#ea580c', badgeBg: '#c2410c', codeColor: '#fb923c', codeBg: '#1f0a00', codeBorder: '#fb923c' },
+  'vvip - flash sale':  { rowBg: '#ffe4e6', accentColor: '#e11d48', badgeBg: '#9f1239', codeColor: '#fb7185', codeBg: '#1f0010', codeBorder: '#fb7185' },
+};
+
+// ─── getTier: kenali tier dari label kategori ───
+function getTier(kategori) {
+  const k = String(kategori || '').toLowerCase().trim();
+  if (k.includes('vvip')) return k.includes('flash') ? 'vvip - flash sale' : 'vvip';
+  if (k.includes('vip'))  return k.includes('flash') ? 'vip - flash sale'  : 'vip';
+  if (k.includes('reguler') || k.includes('regular'))
+    return k.includes('flash') ? 'reguler - flash sale' : 'reguler';
+  return 'early bird';
+}
+
+// ─── Apakah tier ini termasuk Flash Sale? ───
+function isFlashSale(tier) {
+  return tier.includes('flash sale');
+}
+
+// ─── Tier dasar (tanpa flash) ───
+function baseTier(tier) {
+  return tier.replace(' - flash sale', '');
+}
+
+function formatRp(num) {
+  const n = Number(String(num).replace(/[^0-9]/g, '')) || 0;
+  return 'Rp ' + n.toLocaleString('id-ID');
+}
+
+function getRawNumber(val) {
+  return Number(String(val).replace(/[^0-9]/g, '')) || 0;
+}
+
+function getCpList() {
+  return CONTACT_PERSONS.map(cp => `<strong>${cp.nama}</strong>: ${cp.wa}`).join('<br>');
+}
+
+function getCpListPlain() {
+  return CONTACT_PERSONS.map(cp => `${cp.nama}: ${cp.wa}`).join(' | ');
+}
+
+// ====================== SETUP DROPDOWN ======================
+function setupDropdown() {
+  const ss    = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) { SpreadsheetApp.getUi().alert('❌ Sheet tidak ditemukan!'); return; }
+
+  const lastRow = sheet.getLastRow();
+
+  // Header kolom K & L
+  sheet.getRange(1, KOLOM_STATUS).setValue('Status')
+    .setFontWeight('bold').setBackground('#1E90FF').setFontColor('#ffffff');
+  sheet.getRange(1, KOLOM_KODE_TIKET).setValue('Kode Tiket')
+    .setFontWeight('bold').setBackground('#1E90FF').setFontColor('#ffffff');
+
+  if (lastRow < 2) { SpreadsheetApp.getUi().alert('✅ Header sudah diset.'); return; }
+
+  const rule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(['MENUNGGU', 'TERVERIFIKASI', 'DITOLAK'], true)
+    .setAllowInvalid(false).build();
+
+  sheet.getRange(2, KOLOM_STATUS, lastRow - 1, 1).setDataValidation(rule);
+  SpreadsheetApp.getUi().alert('✅ Dropdown berhasil dipasang di kolom K!');
+}
+
+// ====================== PASANG TRIGGER ======================
+function pasangTrigger() {
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(t => {
+    if (t.getHandlerFunction() === 'onEditTrigger') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('onEditTrigger')
+    .forSpreadsheet(SPREADSHEET_ID).onEdit().create();
+  SpreadsheetApp.getUi().alert('✅ Trigger onEdit berhasil dipasang!');
+}
+
+// ====================== TRIGGER ON EDIT ======================
+function onEditTrigger(e) {
+  if (!e || !e.range) return;
+
+  const sheet = e.source.getActiveSheet();
+  if (sheet.getName() !== SHEET_NAME) return;
+
+  const row = e.range.getRow();
+  const col = e.range.getColumn();
+  if (col !== KOLOM_STATUS || row < 2) return;
+
+  const newStatus = String(e.range.getValue() || '').trim().toUpperCase();
+  // Baca 13 kolom
+  const rowData = sheet.getRange(row, 1, 1, 13).getValues()[0];
+
+  const nomorOrder = String(rowData[KOLOM_NOMOR_ORDER - 1]);
+  const email      = String(rowData[KOLOM_EMAIL - 1] || '').trim();
+  const kategori   = String(rowData[KOLOM_KATEGORI - 1] || '');
+  const tier       = getTier(kategori);
+  const theme      = TIER_THEME[tier] || TIER_THEME['reguler'];
+
+  if (!email) { console.log('Email kosong di baris ' + row); return; }
+
+  try {
+    if (newStatus === 'TERVERIFIKASI') {
+      sheet.getRange(row, 1, 1, 13).setBackground(theme.rowBg).setFontColor('#1a1a1a');
+      e.range.setBackground('#c6efce').setFontColor('#276221').setFontWeight('bold');
+
+      const tiketKe  = rowData[KOLOM_TIKET_KE - 1] || 1;
+      const kodeTiket = 'TKT-' + nomorOrder.replace('PS-', '') + '-' + String(tiketKe).padStart(2, '0');
+      sheet.getRange(row, KOLOM_KODE_TIKET).setValue(kodeTiket);
+
+      GmailApp.sendEmail(
+        email,
+        '[Pentas Besar 2026] Pembayaran Terverifikasi - ' + nomorOrder,
+        '',
+        { htmlBody: emailTerverifikasi(rowData, kodeTiket, theme, tier) }
+      );
+      console.log('Email TERVERIFIKASI terkirim ke ' + email);
+
+    } else if (newStatus === 'DITOLAK') {
+      sheet.getRange(row, 1, 1, 13).setBackground('#fce4e4').setFontColor('#7f0000');
+      e.range.setBackground('#ffc7ce').setFontColor('#9c0006').setFontWeight('bold');
+      sheet.getRange(row, KOLOM_KODE_TIKET).setValue('');
+
+      GmailApp.sendEmail(
+        email,
+        '[Pentas Besar 2026] Pemesanan Tidak Diterima - ' + nomorOrder,
+        '',
+        { htmlBody: emailDitolak(rowData) }
+      );
+      console.log('Email DITOLAK terkirim ke ' + email);
+
+    } else if (newStatus === 'MENUNGGU') {
+      sheet.getRange(row, 1, 1, 13).setBackground(theme.rowBg || '#ffffff').setFontColor('#1a1a1a');
+      e.range.setBackground('#fff2cc').setFontColor('#7d6608').setFontWeight('normal');
+      sheet.getRange(row, KOLOM_KODE_TIKET).setValue('');
+    }
+  } catch (err) {
+    console.error('onEditTrigger baris ' + row + ': ' + err.message);
+  }
+}
+
+// ====================== doGet (PERBAIKAN LIVE UPDATE QUOTA) ======================
+function doGet(e) {
+  const action = e && e.parameter && e.parameter.action;
+
+  // ── quota_all: dipakai oleh dashboard & website ──
+  if (action === 'quota_all') {
+    try {
+      const sheet = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(SHEET_NAME);
+      if (!sheet) return jsonOk({ reguler: 0, vip: 0, vvip: 0 });
+
+      const rows = sheet.getDataRange().getValues();
+      let cntEB = 0, cntReg = 0, cntRegFS = 0, cntVip = 0, cntVipFS = 0, cntVvip = 0, cntVvipFS = 0;
+
+      for (let i = 1; i < rows.length; i++) {
+        const t = getTier(rows[i][KOLOM_KATEGORI - 1]);
+        if (t === 'early bird')          cntEB++;
+        else if (t === 'reguler')        cntReg++;
+        else if (t === 'reguler - flash sale') cntRegFS++;
+        else if (t === 'vip')            cntVip++;
+        else if (t === 'vip - flash sale')     cntVipFS++;
+        else if (t === 'vvip')           cntVvip++;
+        else if (t === 'vvip - flash sale')    cntVvipFS++;
+      }
+
+      // Total terjual per kategori (termasuk flash sale)
+      const totalReg  = cntEB + cntReg + cntRegFS;   // EB mengurangi slot reguler
+      const totalVip  = cntVip + cntVipFS;
+      const totalVvip = cntVvip + cntVvipFS;
+
+      const sisaReg  = Math.max(0, KAPASITAS_REGULER_TOTAL - totalReg);
+      const sisaVip  = Math.max(0, KAPASITAS_VIP - totalVip);
+      const sisaVvip = Math.max(0, KAPASITAS_VVIP - totalVvip);
+
+      return jsonOk({
+        terjual: {
+          'early bird':  cntEB,
+          'reguler':     cntReg + cntRegFS,
+          'vip':         cntVip + cntVipFS,
+          'vvip':        cntVvip + cntVvipFS,
+        },
+        kapasitas: {
+          reguler: KAPASITAS_REGULER_TOTAL,
+          vip:     KAPASITAS_VIP,
+          vvip:    KAPASITAS_VVIP,
+        },
+        sisa: {
+          reguler: sisaReg,
+          vip:     sisaVip,
+          vvip:    sisaVvip,
+        },
+        // Field sold_out dipakai website untuk otomatis disable kartu tiket
+        sold_out: {
+          reguler: sisaReg <= 0,
+          vip:     sisaVip <= 0,
+          vvip:    sisaVvip <= 0,
+        }
+      });
+    } catch (err) {
+      return jsonOk({ error: err.message });
+    }
+  }
+
+  return jsonOk({ status: 'ok', message: 'Apps Script aktif!' });
+}
+
+// ====================== doPost ======================
+function doPost(e) {
+  try {
+    const data = JSON.parse(e.postData.contents);
+    const sheet = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(SHEET_NAME);
+    if (!sheet) throw new Error('Sheet tidak ditemukan.');
+
+    // ─── Tentukan label kategori ───
+    // Jika flash sale aktif, tambahkan " - Flash Sale" ke label
+    let kategoriLabel = String(data.kategori || '');
+    if (data.flashSale === true) {
+      kategoriLabel = kategoriLabel + ' - Flash Sale';
+    }
+
+    const tierInput  = getTier(kategoriLabel);
+    const baseTierInput = baseTier(tierInput);
+
+    // ─── Hitung kuota dari spreadsheet ───
+    const rows = sheet.getDataRange().getValues();
+    let cntEB = 0, cntReg = 0, cntVip = 0, cntVvip = 0;
+    for (let i = 1; i < rows.length; i++) {
+      const t = baseTier(getTier(rows[i][KOLOM_KATEGORI - 1]));
+      if (t === 'early bird') cntEB++;
+      else if (t === 'reguler') cntReg++;
+      else if (t === 'vip')    cntVip++;
+      else if (t === 'vvip')   cntVvip++;
+    }
+
+    const jumlahBeli = Number(data.jumlah) || 1;
+
+    // Cek kuota — tolak otomatis jika habis
+    if (baseTierInput === 'reguler') {
+      const totalReg = cntEB + cntReg;
+      const sisaReg  = KAPASITAS_REGULER_TOTAL - totalReg;
+      if (sisaReg <= 0)
+        return jsonOk({ status: 'sold_out', message: 'Maaf, kursi Reguler sudah habis terjual.' });
+      if (sisaReg < jumlahBeli)
+        return jsonOk({ status: 'error', message: 'Sisa kursi Reguler hanya ' + sisaReg + ' kursi, tidak cukup untuk ' + jumlahBeli + ' tiket.' });
+    } else if (baseTierInput === 'vip') {
+      const sisaVip = KAPASITAS_VIP - cntVip;
+      if (sisaVip <= 0)
+        return jsonOk({ status: 'sold_out', message: 'Maaf, kursi VIP sudah habis terjual.' });
+      if (sisaVip < jumlahBeli)
+        return jsonOk({ status: 'error', message: 'Sisa kursi VIP hanya ' + sisaVip + ' kursi, tidak cukup untuk ' + jumlahBeli + ' tiket.' });
+    } else if (baseTierInput === 'vvip') {
+      const sisaVvip = KAPASITAS_VVIP - cntVvip;
+      if (sisaVvip <= 0)
+        return jsonOk({ status: 'sold_out', message: 'Maaf, kursi VVIP sudah habis terjual.' });
+      if (sisaVvip < jumlahBeli)
+        return jsonOk({ status: 'error', message: 'Sisa kursi VVIP hanya ' + sisaVvip + ' kursi, tidak cukup untuk ' + jumlahBeli + ' tiket.' });
+    }
+
+    // ─── Simpan foto ───
+    const fotoBase64 = data.foto || data.fotoBase64 || '';
+    const fotoMime   = data.fotoMime || 'image/jpeg';
+    const fotoLink   = saveFotoDrive(fotoBase64, fotoMime, data.nomorOrder);
+
+    // ─── Simpan ke sheet dengan label yang sudah benar ───
+    data.kategori = kategoriLabel;
+    saveToSheet(data, fotoLink, sheet);
+
+    // ─── Kirim email ───
+    sendEmailMenunggu(data);
+
+    return jsonOk({ status: 'ok' });
+  } catch (err) {
+    console.error('doPost: ' + err.message);
+    return jsonOk({ status: 'error', message: err.message });
+  }
+}
+
+// ====================== saveToSheet (FIXED) ======================
+function saveToSheet(data, fotoLink, sheet) {
+  const tier     = getTier(data.kategori);
+  const theme    = TIER_THEME[tier] || TIER_THEME['reguler'];
+  const hargaNum = Number(data.hargaSatuan) || 0;
+  const hargaFmt = formatRp(hargaNum);
+  const jumlah   = Number(data.jumlah) || 1;
+
+  // Warna baris per tier
+  const tierPastel = {
+    'early bird':         '#dbeafe',
+    'reguler':            '#dcfce7',
+    'reguler - flash sale': '#bbf7d0',
+    'vip':                '#fef9c3',
+    'vip - flash sale':   '#fde68a',
+    'vvip':               '#ffedd5',
+    'vvip - flash sale':  '#fce7f3',
+  };
+  const rowColor = tierPastel[tier] || '#ffffff';
+
+  data.persons.forEach((person, idx) => {
+    // FIX: Simpan URL foto sebagai teks biasa (bukan formula HYPERLINK)
+    // Ini menghindari #ERROR! saat URL tidak valid / karena formula salah
+    const fotoCell = fotoLink || '(tidak ada foto)';
+
+    sheet.appendRow([
+      data.nomorOrder,         // A: Nomor Order
+      data.waktu,              // B: Waktu
+      person.email,            // C: Email
+      person.nama,             // D: Nama
+      person.hp || '-',        // E: No HP
+      person.asal || '-',      // F: Asal/Instansi
+      data.kategori,           // G: Kategori (sudah include "- Flash Sale" jika ada)
+      hargaFmt,                // H: Harga Satuan
+      idx + 1,                 // I: Tiket ke-
+      fotoCell,                // J: Link Foto (teks biasa, bukan formula)
+      'MENUNGGU',              // K: Status
+      '',                      // L: Kode Tiket (kosong dulu)
+      jumlah                   // M: Jumlah Tiket
+    ]);
+
+    const newRow = sheet.getLastRow();
+
+    // Warna seluruh baris
+    sheet.getRange(newRow, 1, 1, 13)
+      .setBackground(rowColor)
+      .setFontColor('#1a1a1a');
+
+    // Bold kolom Kategori
+    sheet.getRange(newRow, KOLOM_KATEGORI).setFontWeight('bold');
+
+    // FIX: RichTextValue dengan offset yang benar — tidak ada #ERROR!
+    const fotoRange = sheet.getRange(newRow, KOLOM_FOTO);
+    if (fotoCell.startsWith('https')) {
+      try {
+        const label = 'Lihat Bukti';
+        const richText = SpreadsheetApp.newRichTextValue()
+          .setText(label)
+          .setLinkUrl(0, label.length, fotoCell)
+          .build();
+        fotoRange.setRichTextValue(richText)
+          .setFontColor('#1155CC')
+          .setFontStyle('italic');
+      } catch (err) {
+        fotoRange.setValue(fotoCell);
+        console.log('RichText gagal, simpan teks: ' + err.message);
+      }
+    } else {
+      fotoRange.setValue(fotoCell);
+    }
+
+    // Dropdown status di kolom K
+    const rule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(['MENUNGGU', 'TERVERIFIKASI', 'DITOLAK'], true)
+      .setAllowInvalid(false).build();
+
+    sheet.getRange(newRow, KOLOM_STATUS)
+      .setDataValidation(rule)
+      .setBackground('#fff2cc')
+      .setFontColor('#7d6608');
+  });
+}
+
+// ====================== saveFotoDrive ======================
+function saveFotoDrive(base64Data, mime, nomorOrder) {
+  try {
+    if (!base64Data || String(base64Data).length < 20) return '(tidak ada foto)';
+
+    let cleanBase64 = String(base64Data);
+    if (cleanBase64.indexOf('base64,') !== -1) {
+      cleanBase64 = cleanBase64.split('base64,')[1];
+    }
+    cleanBase64 = cleanBase64.replace(/\s/g, '');
+
+    const mimeType = mime || 'image/jpeg';
+    const ext      = (mimeType.split('/')[1] || 'jpg').split('+')[0];
+
+    const bytes  = Utilities.base64Decode(cleanBase64);
+    const blob   = Utilities.newBlob(bytes, mimeType, 'bukti_' + nomorOrder + '.' + ext);
+    const folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
+    const file   = folder.createFile(blob);
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+    console.log('Foto OK: ' + file.getUrl());
+    return file.getUrl();
+  } catch (err) {
+    console.error('saveFotoDrive ERROR: ' + err.message);
+    return '(gagal upload: ' + err.message + ')';
+  }
+}
+
+// ====================== sendEmailMenunggu ======================
+function sendEmailMenunggu(data) {
+  if (!data.persons || data.persons.length === 0) return;
+
+  const hargaNum = Number(data.hargaSatuan) || 0;
+  const jumlah   = Number(data.jumlah) || 1;
+  const total    = hargaNum * jumlah;
+  const tier     = getTier(data.kategori);
+  const theme    = TIER_THEME[tier] || TIER_THEME['reguler'];
+  const isFS     = isFlashSale(tier);
+
+  data.persons.forEach((person) => {
+    if (!person.email) return;
+    try {
+      const subjectPrefix = isFS
+        ? '[Pentas Besar 2026] FLASH SALE — Pemesanan Diterima'
+        : '[Pentas Besar 2026] Pemesanan Diterima';
+
+      GmailApp.sendEmail(
+        person.email,
+        subjectPrefix + ' - ' + data.nomorOrder,
+        '',
+        { htmlBody: emailMenunggu(data, person, hargaNum, total, theme, isFS) }
+      );
+    } catch (err) {
+      console.error('Gagal kirim email menunggu ke ' + person.email + ': ' + err.message);
+    }
+  });
+}
+
+// ══════════════════════════════════════════════════════════
+//  EMAIL TEMPLATES
+// ══════════════════════════════════════════════════════════
+
+function emailHeader(theme, kategori, isFlash) {
+  const flashBadge = isFlash
+    ? `<div style="display:inline-block;margin-top:6px;background:#f59e0b;color:#1a1a1a;padding:3px 12px;border-radius:12px;font-size:10px;font-weight:bold;letter-spacing:1px;">⚡FLASH SALE</div>`
+    : '';
+  return `
+  <tr>
+    <td style="background:#0F172A;padding:28px 30px 20px;text-align:center;border-bottom:3px solid ${theme.accentColor};">
+      <p style="margin:0;font-size:13px;letter-spacing:3px;color:#64748b;text-transform:uppercase;">Pentas Besar 2026</p>
+      <h1 style="margin:10px 0 0;font-size:22px;color:${theme.accentColor};font-style:italic;font-weight:normal;">Entah Kapan Ku Sebut Itu Rumah</h1>
+      <div style="display:inline-block;margin-top:12px;background:${theme.badgeBg};color:#ffffff;padding:4px 18px;border-radius:20px;font-size:11px;font-weight:bold;letter-spacing:2px;text-transform:uppercase;">${kategori}</div>
+      ${flashBadge}
+    </td>
+  </tr>`;
+}
+
+function emailFooter() {
+  return `
+  <tr>
+    <td style="background:#080c12;padding:14px;text-align:center;font-size:11px;color:#334155;border-top:1px solid #1e2a44;">
+      Terimakasih dan Selamat menyaksikan &nbsp;&middot;&nbsp; Pentas Besar 2026
+    </td>
+  </tr>`;
+}
+
+function tabelDetail(rows, theme) {
+  let html = `<table width="100%" cellpadding="0" cellspacing="0" style="background:#1e2937;border-radius:10px;margin:16px 0;border:1px solid #2a3a50;overflow:hidden;border-collapse:collapse;">
+    <tr><td colspan="2" style="background:#151f2e;padding:10px 16px;font-size:10px;letter-spacing:2px;color:${theme.accentColor};text-transform:uppercase;font-weight:bold;">Detail Pesanan</td></tr>`;
+  rows.forEach((r, i) => {
+    const bg = i % 2 === 0 ? '' : 'background:#182435;';
+    html += `<tr style="${bg}"><td style="padding:10px 16px;color:#64748b;font-size:13px;">${r[0]}</td><td style="padding:10px 16px;text-align:right;color:${r[2] || '#e2e8f0'};font-size:13px;font-weight:${r[3] || 'normal'};">${r[1]}</td></tr>`;
+  });
+  html += `</table>`;
+  return html;
+}
+
+// Template Email MENUNGGU (dengan variasi Flash Sale)
+function emailMenunggu(data, person, hargaNum, totalHarga, theme, isFS) {
+  const jumlah    = Number(data.jumlah) || 1;
+  const flashInfo = isFS ? ' 🎉 (Flash Sale 50%)' : '';
+
+  const rows = [
+    ['No. Order',     data.nomorOrder,        theme.accentColor, 'bold'],
+    ['Kategori',      data.kategori,           '#e2e8f0',         'bold'],
+    ['Harga Satuan',  formatRp(hargaNum) + flashInfo, '#e2e8f0', 'normal'],
+    ['Jumlah Tiket',  jumlah + ' tiket',       '#e2e8f0',         'normal'],
+    ['Total Bayar',   formatRp(totalHarga),    theme.accentColor, 'bold'],
+    ['Nama',          person.nama,             '#e2e8f0',         'normal'],
+    ['No. HP',        person.hp || '-',        '#e2e8f0',         'normal'],
+    ['Asal',          person.asal || '-',      '#e2e8f0',         'normal'],
+  ];
+
+  // Banner khusus Flash Sale
+  const flashBanner = isFS ? `
+  <tr>
+    <td style="background:linear-gradient(135deg,#92400e,#d97706);padding:14px;text-align:center;color:#fef3c7;font-size:14px;font-weight:bold;letter-spacing:1px;">
+      ⚡ PEMESANAN FLASH SALE DITERIMA — MENUNGGU VERIFIKASI
+    </td>
+  </tr>` : `
+  <tr>
+    <td style="background:#1e3a5f;padding:14px;text-align:center;color:#93c5fd;font-size:14px;font-weight:bold;letter-spacing:1px;">
+      PEMESANAN DITERIMA — MENUNGGU VERIFIKASI
+    </td>
+  </tr>`;
+
+  const flashNote = isFS ? `
+    <div style="background:#1c1200;border:1px solid #d97706;border-radius:8px;padding:14px;margin:16px 0;text-align:center;">
+      <p style="margin:0;font-size:13px;color:#fbbf24;">⚡ Kamu menggunakan kode Flash Sale!</p>
+      <p style="margin:6px 0 0;font-size:12px;color:#78350f;">Harga spesial 50% telah diterapkan pada pesananmu.</p>
+    </div>` : '';
+
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8"></head>
+<body style="margin:0;padding:0;background:#0A0C10;font-family:Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#0A0C10;padding:20px;">
+<tr><td align="center">
+<table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#0f1623;border-radius:14px;overflow:hidden;border:1px solid #1e2a44;">
+  ${emailHeader(theme, data.kategori, isFS)}
+  ${flashBanner}
+  <tr><td style="padding:28px 30px;">
+    <p style="font-size:15px;color:#e0e0e0;margin:0 0 8px;">Halo, <strong style="color:${theme.accentColor};">${person.nama}</strong>,</p>
+    <p style="font-size:14px;line-height:1.7;color:#94a3b8;margin:0 0 20px;">
+      Pemesanan tiket kamu sudah kami terima. Panitia akan memverifikasi bukti pembayaranmu dalam 1x24 jam.
+    </p>
+    ${flashNote}
+    ${tabelDetail(rows, theme)}
+    <p style="font-size:12px;color:#475569;text-align:center;margin-top:20px;">
+      Butuh bantuan? Hubungi CP berikut via WhatsApp:<br>${getCpList()}
+    </p>
+  </td></tr>
+  ${emailFooter()}
+</table>
+</td></tr>
+</table>
+</body></html>`;
+}
+
+// Template Email TERVERIFIKASI
+function emailTerverifikasi(rowData, kodeTiket, theme, tier) {
+  const nomorOrder = String(rowData[KOLOM_NOMOR_ORDER - 1]);
+  const nama       = rowData[KOLOM_NAMA - 1];
+  const emailUser  = rowData[KOLOM_EMAIL - 1];
+  const hp         = rowData[KOLOM_HP - 1];
+  const instansi   = rowData[KOLOM_ASAL - 1];
+  const kategori   = rowData[KOLOM_KATEGORI - 1];
+  const hargaNum   = getRawNumber(rowData[KOLOM_HARGA - 1]);
+  const tiketKe    = rowData[KOLOM_TIKET_KE - 1];
+  const jumlah     = Number(rowData[KOLOM_JML_TIKET - 1]) || 1;
+  const totalHarga = hargaNum * jumlah;
+  const isFS       = isFlashSale(tier);
+
+  const flashNote = isFS
+    ? `<p style="font-size:11px;color:#f59e0b;margin:6px 0 0;">⚡ Tiket Flash Sale</p>` : '';
+
+  const rows = [
+    ['No. Order',     nomorOrder,          theme.accentColor, 'bold'],
+    ['Nama',          nama,                '#e2e8f0',         'normal'],
+    ['Email',         emailUser,           '#e2e8f0',         'normal'],
+    ['No. HP',        hp,                  '#e2e8f0',         'normal'],
+    ['Instansi/Asal', instansi,            '#e2e8f0',         'normal'],
+    ['Jenis Tiket',   kategori,            theme.accentColor, 'bold'],
+    ['Jumlah Tiket',  jumlah + ' tiket',   '#e2e8f0',         'normal'],
+    ['Total Bayar',   formatRp(totalHarga),theme.accentColor, 'bold'],
+  ];
+
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8"></head>
+<body style="margin:0;padding:0;background:#0A0C10;font-family:Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#0A0C10;padding:20px;">
+<tr><td align="center">
+<table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#0f1623;border-radius:14px;overflow:hidden;border:1px solid #1e2a44;">
+  ${emailHeader(theme, kategori, isFS)}
+  <tr><td style="background:#14532d;padding:14px;text-align:center;color:#86efac;font-size:14px;font-weight:bold;letter-spacing:1px;">
+    PEMBAYARAN BERHASIL TERVERIFIKASI ✓
+  </td></tr>
+  <tr><td style="padding:28px 30px;">
+    <p style="font-size:15px;color:#e0e0e0;margin:0 0 8px;">Halo, <strong style="color:${theme.accentColor};">${nama}</strong>,</p>
+    <p style="font-size:14px;line-height:1.7;color:#94a3b8;margin:0 0 20px;">
+      Pembayaranmu telah dikonfirmasi. Simpan kode tiket di bawah ini dan tunjukkan saat masuk.
+    </p>
+    <div style="background:${theme.codeBg};border:2px solid ${theme.codeBorder};border-radius:12px;padding:24px;margin:20px 0;text-align:center;">
+      <p style="margin:0 0 8px;font-size:10px;letter-spacing:3px;color:${theme.accentColor};text-transform:uppercase;">Kode Tiket</p>
+      <p style="margin:0;font-size:28px;font-weight:bold;color:${theme.codeColor};letter-spacing:6px;font-family:monospace;">${kodeTiket}</p>
+      <p style="margin:10px 0 0;font-size:11px;color:#475569;">Tiket ke-${tiketKe} &nbsp;&middot;&nbsp; ${kategori}</p>
+      ${flashNote}
+    </div>
+    ${tabelDetail(rows, theme)}
+    <p style="font-size:12px;color:#475569;text-align:center;margin-top:20px;">
+      Ada pertanyaan? Hubungi CP berikut via WhatsApp:<br>${getCpList()}
+    </p>
+  </td></tr>
+  ${emailFooter()}
+</table>
+</td></tr>
+</table>
+</body></html>`;
+}
+
+// Template Email DITOLAK
+function emailDitolak(rowData) {
+  const nama       = rowData[KOLOM_NAMA - 1];
+  const nomorOrder = String(rowData[KOLOM_NOMOR_ORDER - 1]);
+  const kategori   = rowData[KOLOM_KATEGORI - 1];
+  const theme      = { accentColor: '#ef4444', badgeBg: '#b91c1c' };
+
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8"></head>
+<body style="margin:0;padding:0;background:#0A0C10;font-family:Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#0A0C10;padding:20px;">
+<tr><td align="center">
+<table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#0f1623;border-radius:14px;overflow:hidden;border:1px solid #1e2a44;">
+  ${emailHeader(theme, kategori, false)}
+  <tr><td style="background:#7f1d1d;padding:14px;text-align:center;color:#fca5a5;font-size:14px;font-weight:bold;letter-spacing:1px;">
+    PEMESANAN TIDAK DITERIMA
+  </td></tr>
+  <tr><td style="padding:28px 30px;">
+    <p style="font-size:15px;color:#e0e0e0;margin:0 0 8px;">Halo, <strong>${nama}</strong>,</p>
+    <p style="font-size:14px;line-height:1.7;color:#94a3b8;margin:0 0 16px;">
+      Mohon maaf, pemesanan dengan nomor order <strong style="color:#fca5a5;">${nomorOrder}</strong> tidak dapat diproses karena bukti pembayaran tidak valid atau tidak sesuai.
+    </p>
+    <p style="font-size:14px;line-height:1.7;color:#94a3b8;">
+      Silakan hubungi panitia untuk informasi lebih lanjut atau lakukan pemesanan ulang.
+    </p>
+    <div style="background:#1f0a0a;border:1px solid #7f1d1d;border-radius:8px;padding:16px;margin:20px 0;text-align:center;">
+      <p style="margin:0;font-size:12px;color:#f87171;">Hubungi CP berikut via WhatsApp:</p>
+      <p style="margin:8px 0 0;font-size:15px;color:#fca5a5;">${getCpListPlain()}</p>
+    </div>
+  </td></tr>
+  ${emailFooter()}
+</table>
+</td></tr>
+</table>
+</body></html>`;
+}
+
+// ====================== HELPER ======================
+function jsonOk(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
